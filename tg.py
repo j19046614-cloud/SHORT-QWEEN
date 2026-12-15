@@ -1,80 +1,85 @@
+"""Envío de señales y comandos por Telegram."""
 import asyncio
-import os
+import logging
 
-import aiohttp
+from aiohttp import ClientTimeout, FormData
 
-from settings import cfg
+log = logging.getLogger("telegram")
 
 
 class Telegram:
-    def __init__(self):
-        self.base = f"https://api.telegram.org/bot{cfg.tg_token}"
-        self.session = None
-        self.offset = 0
+    def __init__(self, session, token, chat_id):
+        self.session, self.chat_id = session, chat_id
+        self.api = f"https://api.telegram.org/bot{token}" if token else ""
+        self.lock = asyncio.Lock()
 
-    async def _s(self):
-        if self.session is None or self.session.closed:
-            self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40))
-        return self.session
-
-    async def close(self):
-        if self.session is not None and not self.session.closed:
-            await self.session.close()
-
-    async def send(self, text, chat=None):
-        chat = chat or cfg.tg_chat
-        if not cfg.tg_token or not chat:
-            print("[TELEGRAM no configurado]\n" + text + "\n")
+    async def send(self, text, chat_id=None):
+        chat = chat_id or self.chat_id
+        if not self.api or not chat:
+            log.info("(Telegram sin configurar)\n%s", text)
             return
-        try:
-            s = await self._s()
-            async with s.post(f"{self.base}/sendMessage", json={
-                "chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
-                "disable_web_page_preview": True}) as r:
-                if r.status != 200:
-                    print("Telegram error", r.status, await r.text())
-        except Exception as e:
-            print("Telegram excepción:", e)
+        payload = {"chat_id": chat, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        async with self.lock:
+            try:
+                for _ in range(3):
+                    async with self.session.post(f"{self.api}/sendMessage", json=payload,
+                                                 timeout=ClientTimeout(total=20)) as r:
+                        if r.status == 429:
+                            await asyncio.sleep((await r.json())["parameters"]["retry_after"])
+                            continue
+                        if r.status != 200:
+                            log.warning("Telegram %s: %s", r.status, await r.text())
+                        break
+            except Exception as e:  # sin detalle: la URL lleva el token
+                log.warning("No se pudo enviar: %s", type(e).__name__)
+            await asyncio.sleep(1.1)
 
-    async def send_file(self, path, chat=None):
-        """Envía un archivo como documento (usado por /export)."""
-        chat = chat or cfg.tg_chat
-        if not os.path.exists(path):
-            await self.send("📂 Aún no existe memory.json (todavía no hay señales guardadas).", chat)
+    async def photo(self, png, caption):
+        if not self.api or not self.chat_id:
+            log.info("(Telegram sin configurar, con gráfico)\n%s", caption)
             return
-        try:
-            with open(path, "rb") as f:
-                blob = f.read()
-            data = aiohttp.FormData()
-            data.add_field("chat_id", str(chat))
-            data.add_field("document", blob, filename=os.path.basename(path))
-            s = await self._s()
-            async with s.post(f"{self.base}/sendDocument", data=data) as r:
-                if r.status != 200:
-                    print("Telegram error", r.status, await r.text())
-        except Exception as e:
-            print("Telegram send_file excepción:", e)
+        if len(caption) > 1024:  # límite de Telegram para pies de foto
+            await self.photo(png, caption.split("\n")[0])
+            return await self.send(caption)
+        form = FormData({"chat_id": self.chat_id, "caption": caption, "parse_mode": "HTML"})
+        form.add_field("photo", png, filename="grafico.png", content_type="image/png")
+        async with self.lock:
+            try:
+                async with self.session.post(f"{self.api}/sendPhoto", data=form,
+                                             timeout=ClientTimeout(total=30)) as r:
+                    if r.status != 200:
+                        log.warning("Telegram %s: %s", r.status, await r.text())
+            except Exception as e:
+                log.warning("No se pudo enviar el gráfico: %s", type(e).__name__)
+            await asyncio.sleep(1.1)
 
-    async def poll_commands(self, handler):
-        """Escucha /stats /status /start."""
-        if not cfg.tg_token:
+    async def listen(self, command):
+        if not self.api:
             return
+        offset = 0
         while True:
             try:
-                s = await self._s()
-                async with s.get(f"{self.base}/getUpdates", params={"offset": self.offset, "timeout": 25}) as r:
+                async with self.session.get(f"{self.api}/getUpdates",
+                                            params={"offset": offset, "timeout": 30},
+                                            timeout=ClientTimeout(total=40)) as r:
                     data = await r.json()
-                if not data.get("ok", False):
-                    print("getUpdates error:", data.get("error_code"), data.get("description"))
-                    await asyncio.sleep(5)      # p. ej. 409 = otra instancia del bot usando el mismo token
+                if not data.get("ok"):
+                    log.warning("Telegram: %s", data.get("description"))
+                    await asyncio.sleep(10)
                     continue
-                for u in data.get("result", []):
-                    self.offset = u["update_id"] + 1
-                    m = u.get("message") or {}
-                    txt = (m.get("text") or "").strip().lower()
-                    chat = str(m.get("chat", {}).get("id", ""))
-                    if txt.startswith("/") and chat:
-                        await handler(txt.split()[0].split("@")[0], chat)
+                for update in data["result"]:
+                    offset = update["update_id"] + 1
+                    msg = update.get("message") or update.get("channel_post") or {}
+                    chat = str(msg.get("chat", {}).get("id", ""))
+                    words = (msg.get("text") or "").split()
+                    if not words:
+                        continue
+                    cmd = words[0].split("@")[0].lower()
+                    if cmd in ("/id", "/start"):
+                        await self.send(f"Tu TELEGRAM_CHAT_ID es <code>{chat}</code>", chat)
+                    elif chat == self.chat_id:  # solo tú puedes mandar órdenes
+                        await self.send(await command(cmd, words[1:]))
             except Exception as e:
-                print("poll error:", e)
-                await asyncio.sleep(5)
+                log.warning("Escucha de comandos: %s", type(e).__name__)
+                await asyncio.sleep(10)
